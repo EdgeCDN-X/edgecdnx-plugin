@@ -145,6 +145,56 @@ func TestDNSEndpointSnapshotEvents(t *testing.T) {
 	}
 }
 
+func TestDNSEndpointNameIndexTracksSharedNames(t *testing.T) {
+	manager := newTestDNSEndpointManager()
+	handlers := manager.endpointEventHandlers()
+	plugin := EdgeCDNX{
+		DNSEndpointManager: manager,
+		ZoneManager:        delegationZoneManager(t, "example.com."),
+	}
+	assertNegative := func(name string, wantRcode int) {
+		t.Helper()
+		msg, rcode, err := delegationQuery(t, plugin, name, dns.TypeTXT)
+		if err != nil || rcode != dns.RcodeSuccess || msg == nil {
+			t.Fatalf("query %s = (%v, %d, %v)", name, msg, rcode, err)
+		}
+		if msg.Rcode != wantRcode || len(msg.Answer) != 0 || len(msg.Ns) != 1 || msg.Ns[0].Header().Rrtype != dns.TypeSOA {
+			t.Fatalf("query %s = %v, want Rcode %d, no answers and SOA", name, msg, wantRcode)
+		}
+	}
+	assertNegative("host.example.com.", dns.RcodeNameError)
+
+	ipv4 := delegationEndpoint("HOST.EXAMPLE.COM", "A", "192.0.2.10")
+	ipv4.Name = "host-a"
+	ipv6 := delegationEndpoint("host.example.com.", "AAAA", "2001:db8::10")
+	ipv6.Name = "host-aaaa"
+	ipv4Object := testDNSEndpointObject(t, ipv4)
+	ipv6Object := testDNSEndpointObject(t, ipv6)
+	handlers.AddFunc(ipv4Object)
+	initial := manager.endpoints.Load()
+	assertNegative("host.example.com.", dns.RcodeSuccess)
+	handlers.AddFunc(ipv6Object)
+
+	renamed := ipv4.DeepCopy()
+	renamed.Spec.DNSName = "other.example.com"
+	renamedObject := testDNSEndpointObject(t, *renamed)
+	handlers.UpdateFunc(ipv4Object, renamedObject)
+	assertNegative("host.example.com.", dns.RcodeSuccess)
+	assertNegative("other.example.com.", dns.RcodeSuccess)
+
+	handlers.DeleteFunc(ipv6Object)
+	assertNegative("host.example.com.", dns.RcodeNameError)
+	assertNegative("other.example.com.", dns.RcodeSuccess)
+	handlers.DeleteFunc(renamedObject)
+	assertNegative("other.example.com.", dns.RcodeNameError)
+	if len(manager.endpoints.Load().names) != 0 {
+		t.Fatal("deleting the last endpoint left indexed names")
+	}
+	if !initial.names["host.example.com."] || initial.names["other.example.com."] {
+		t.Fatalf("old snapshot name index was mutated: %v", initial.names)
+	}
+}
+
 func TestDNSEndpointTypedKeysSeparateRecordTypes(t *testing.T) {
 	manager := newTestDNSEndpointManager()
 	for _, recordType := range []string{"a", "AAAA", "CNAME", "TXT", "MX", "SRV", "NS"} {
@@ -577,7 +627,7 @@ func TestGetDNSEndpointPrefersExactMatchOverWildcard(t *testing.T) {
 	}
 }
 
-func TestGetDNSEndpointCNAMERequiresExactRecordType(t *testing.T) {
+func TestGetDNSEndpointCNAMEAnswersOtherRecordTypes(t *testing.T) {
 	dnsEndpoint := infrastructurev1alpha1.DNSEndpoint{
 		ObjectMeta: metav1.ObjectMeta{Name: "example-cname"},
 		Spec: infrastructurev1alpha1.DNSEndpointSpec{
@@ -587,21 +637,67 @@ func TestGetDNSEndpointCNAMERequiresExactRecordType(t *testing.T) {
 	}
 	manager := newTestDNSEndpointManager(dnsEndpoint)
 
-	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT, dns.TypeCNAME, dns.TypeANY} {
 		t.Run(dns.TypeToString[qtype], func(t *testing.T) {
 			got, err := manager.GetDNSEndpoint("example.com.", qtype)
-			if err == nil {
-				t.Fatalf("GetDNSEndpoint() returned %q, want a lookup miss", got.Name)
+			if err != nil || got.Name != dnsEndpoint.Name {
+				t.Fatalf("GetDNSEndpoint() = (%q, %v), want (%q, nil)", got.Name, err, dnsEndpoint.Name)
 			}
 		})
 	}
+}
 
-	got, err := manager.GetDNSEndpoint("example.com.", dns.TypeCNAME)
-	if err != nil {
-		t.Fatalf("GetDNSEndpoint() returned an error: %v", err)
-	}
-	if got.Name != dnsEndpoint.Name {
-		t.Fatalf("GetDNSEndpoint().Name = %q, want %q", got.Name, dnsEndpoint.Name)
+func TestGetDNSEndpointCNAMEWildcardPrecedenceAndConflicts(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		endpoints   []infrastructurev1alpha1.DNSEndpoint
+		conflict    string
+		wantDNSName string
+	}{
+		{
+			name:        "wildcard CNAME",
+			endpoints:   []infrastructurev1alpha1.DNSEndpoint{delegationEndpoint("*.example.com", "CNAME", "target.example.net.")},
+			wantDNSName: "*.example.com",
+		},
+		{
+			name: "exact CNAME before wildcard A",
+			endpoints: []infrastructurev1alpha1.DNSEndpoint{
+				delegationEndpoint("*.example.com", "A", "192.0.2.10"),
+				delegationEndpoint("alias.example.com", "CNAME", "target.example.net."),
+			},
+			wantDNSName: "alias.example.com",
+		},
+		{
+			name: "exact A before wildcard CNAME",
+			endpoints: []infrastructurev1alpha1.DNSEndpoint{
+				delegationEndpoint("*.example.com", "CNAME", "target.example.net."),
+				delegationEndpoint("alias.example.com", "A", "192.0.2.10"),
+			},
+			wantDNSName: "alias.example.com",
+		},
+		{
+			name:      "conflicting exact CNAME does not fall through to wildcard",
+			endpoints: []infrastructurev1alpha1.DNSEndpoint{delegationEndpoint("*.example.com", "A", "192.0.2.10")},
+			conflict:  "alias.example.com",
+		},
+		{name: "conflicting wildcard CNAME", conflict: "*.example.com"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := newTestDNSEndpointManager(tt.endpoints...)
+			if tt.conflict != "" {
+				manager.Sync.Lock()
+				manager.publishEndpoint(dnsEndpointKey(tt.conflict, "CNAME"), nil, true)
+				manager.Sync.Unlock()
+			}
+			got, err := manager.GetDNSEndpoint("ALIAS.EXAMPLE.COM.", dns.TypeA)
+			if tt.conflict != "" {
+				if !errors.Is(err, errConflictingDNS) {
+					t.Fatalf("GetDNSEndpoint() error = %v, want DNS conflict", err)
+				}
+			} else if err != nil || got.Spec.DNSName != tt.wantDNSName {
+				t.Fatalf("GetDNSEndpoint() = (%q, %v), want (%q, nil)", got.Spec.DNSName, err, tt.wantDNSName)
+			}
+		})
 	}
 }
 

@@ -40,6 +40,7 @@ type DNSEndpointManager struct {
 // Published snapshots and their endpoint configuration must never be mutated.
 type dnsEndpointSnapshot struct {
 	endpoints   map[endpointKey]*dnsEndpointEntry
+	names       map[string]bool
 	conflicts   map[endpointKey]bool
 	delegations map[string]*delegationAnswer
 }
@@ -220,6 +221,9 @@ func (dm *DNSEndpointManager) getDNSEndpoint(qname string, qtype uint16) (*dnsEn
 	if log.D.Value() {
 		log.Debugf("edgecdnx: Looking up DNSEndpoint for %s %s", qname, dns.TypeToString[qtype])
 	}
+	if qtype == dns.TypeNone || qtype == dns.TypeReserved {
+		return nil, fmt.Errorf("reserved DNS query type %d for %s", qtype, qname)
+	}
 	normalizedName := dns.Fqdn(strings.ToLower(qname))
 	key := endpointKey{name: normalizedName, qtype: qtype}
 	if snapshot := dm.endpoints.Load(); snapshot != nil {
@@ -229,11 +233,25 @@ func (dm *DNSEndpointManager) getDNSEndpoint(qname string, qtype uint16) (*dnsEn
 		if dnsEndpoint, ok := snapshot.endpoints[key]; ok {
 			return dnsEndpoint, nil
 		}
+		cnameKey := endpointKey{name: normalizedName, qtype: dns.TypeCNAME}
+		if snapshot.conflicts[cnameKey] {
+			return nil, fmt.Errorf("%w for %s CNAME", errConflictingDNS, qname)
+		}
+		if dnsEndpoint, ok := snapshot.endpoints[cnameKey]; ok {
+			return dnsEndpoint, nil
+		}
 
 		if dot := strings.IndexByte(normalizedName, '.'); dot > 0 && dot < len(normalizedName)-1 {
 			wildcardKey := endpointKey{name: "*." + normalizedName[dot+1:], qtype: qtype}
 			if snapshot.conflicts[wildcardKey] {
 				return nil, fmt.Errorf("%w for wildcard %s", errConflictingDNS, wildcardKey.name)
+			}
+			if dnsEndpoint, ok := snapshot.endpoints[wildcardKey]; ok {
+				return dnsEndpoint, nil
+			}
+			wildcardKey.qtype = dns.TypeCNAME
+			if snapshot.conflicts[wildcardKey] {
+				return nil, fmt.Errorf("%w for wildcard %s CNAME", errConflictingDNS, wildcardKey.name)
 			}
 			if dnsEndpoint, ok := snapshot.endpoints[wildcardKey]; ok {
 				return dnsEndpoint, nil
@@ -278,7 +296,11 @@ func (dm *DNSEndpointManager) publishEndpoint(oldKey endpointKey, endpoint *infr
 		}
 		endpoints[key] = entry
 	}
-	snapshot := &dnsEndpointSnapshot{endpoints: endpoints, conflicts: conflicts}
+	names := make(map[string]bool, len(endpoints))
+	for key := range endpoints {
+		names[key.name] = true
+	}
+	snapshot := &dnsEndpointSnapshot{endpoints: endpoints, names: names, conflicts: conflicts}
 	snapshot.buildDelegations()
 	dm.endpoints.Store(snapshot)
 }

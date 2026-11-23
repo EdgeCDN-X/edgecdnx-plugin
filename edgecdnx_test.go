@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	infrastructurev1alpha1 "github.com/EdgeCDN-X/edgecdnx-controller/api/v1alpha1"
+	coreplugin "github.com/coredns/coredns/plugin"
 	"github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,190 @@ type captureResponseWriter struct {
 func (w *captureResponseWriter) WriteMsg(msg *dns.Msg) error {
 	w.msg = msg.Copy()
 	return nil
+}
+
+func TestServeDNSCNAME(t *testing.T) {
+	tests := []struct {
+		name        string
+		qtype       uint16
+		target      string
+		targetType  string
+		targetValue string
+		wantTypes   []uint16
+		wantRcode   int
+	}{
+		{name: "A external target", qtype: dns.TypeA, target: "target.example.net.", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "AAAA external target", qtype: dns.TypeAAAA, target: "target.example.net.", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "TXT external target", qtype: dns.TypeTXT, target: "target.example.net.", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "explicit CNAME", qtype: dns.TypeCNAME, target: "target.example.net.", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "A with local address", qtype: dns.TypeA, target: "target.example.com.", targetType: "A", targetValue: "192.0.2.10", wantTypes: []uint16{dns.TypeCNAME, dns.TypeA}},
+		{name: "AAAA with local address", qtype: dns.TypeAAAA, target: "target.example.com.", targetType: "AAAA", targetValue: "2001:db8::10", wantTypes: []uint16{dns.TypeCNAME, dns.TypeAAAA}},
+		{name: "AAAA with only local A", qtype: dns.TypeAAAA, target: "target.example.com.", targetType: "A", targetValue: "192.0.2.10", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "CNAME does not follow local address", qtype: dns.TypeCNAME, target: "target.example.com.", targetType: "A", targetValue: "192.0.2.10", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "ANY does not follow local address", qtype: dns.TypeANY, target: "target.example.com.", targetType: "A", targetValue: "192.0.2.10", wantTypes: []uint16{dns.TypeCNAME}},
+		{name: "A missing local target", qtype: dns.TypeA, target: "missing.example.com.", wantTypes: []uint16{dns.TypeCNAME}, wantRcode: dns.RcodeNameError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alias := delegationEndpoint("alias.example.com", "CNAME", tt.target)
+			endpoints := []infrastructurev1alpha1.DNSEndpoint{alias}
+			if tt.targetType != "" {
+				endpoints = append(endpoints, delegationEndpoint(tt.target, tt.targetType, tt.targetValue))
+			}
+			plugin := EdgeCDNX{
+				DNSEndpointManager: newTestDNSEndpointManager(endpoints...),
+				ZoneManager:        delegationZoneManager(t, "example.com."),
+			}
+			query := new(dns.Msg)
+			query.SetQuestion("alias.example.com.", tt.qtype)
+			query.SetEdns0(1232, true)
+			writer := newCaptureResponseWriter()
+			rcode, err := plugin.ServeDNS(context.Background(), writer, query)
+			if err != nil || rcode != dns.RcodeSuccess || writer.msg == nil {
+				t.Fatalf("ServeDNS() = (%d, %v), response = %v", rcode, err, writer.msg)
+			}
+			msg := writer.msg
+			if msg.Rcode != tt.wantRcode || !msg.Authoritative {
+				t.Fatalf("response Rcode = %d, AA = %v, want %d, true", msg.Rcode, msg.Authoritative, tt.wantRcode)
+			}
+			if msg.Question[0] != query.Question[0] {
+				t.Fatalf("question changed: %v", msg.Question)
+			}
+			if len(msg.Answer) != len(tt.wantTypes) {
+				t.Fatalf("Answer = %v, want types %v", msg.Answer, tt.wantTypes)
+			}
+			for i, typ := range tt.wantTypes {
+				if msg.Answer[i].Header().Rrtype != typ || msg.Answer[i].Header().Ttl != 300 {
+					t.Errorf("Answer[%d] = %v, want type %d and TTL 300", i, msg.Answer[i], typ)
+				}
+			}
+			cname, ok := msg.Answer[0].(*dns.CNAME)
+			if !ok || cname.Target != tt.target || cname.Hdr.Name != "alias.example.com." {
+				t.Fatalf("CNAME = %v, want alias.example.com. -> %s", msg.Answer[0], tt.target)
+			}
+			if len(msg.Answer) == 2 && msg.Answer[1].Header().Name != tt.target {
+				t.Errorf("target answer owner = %q, want %q", msg.Answer[1].Header().Name, tt.target)
+			}
+			if len(msg.Answer) == 2 {
+				var address net.IP
+				switch rr := msg.Answer[1].(type) {
+				case *dns.A:
+					address = rr.A
+				case *dns.AAAA:
+					address = rr.AAAA
+				}
+				if !address.Equal(net.ParseIP(tt.targetValue)) {
+					t.Errorf("target address = %v, want %s", address, tt.targetValue)
+				}
+			}
+			if opt := msg.IsEdns0(); opt == nil || opt.UDPSize() != 1232 || !opt.Do() {
+				t.Errorf("EDNS was not preserved: %v", opt)
+			}
+			if tt.wantRcode == dns.RcodeNameError || tt.name == "AAAA with only local A" {
+				if len(msg.Ns) != 1 || msg.Ns[0].Header().Rrtype != dns.TypeSOA {
+					t.Errorf("negative answer lacks SOA: %v", msg.Ns)
+				}
+			}
+		})
+	}
+}
+
+func TestServeDNSPreservesCompletedCNAMEAnswerFromNextPlugin(t *testing.T) {
+	next := coreplugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, text := range []string{
+			"alias.example.net. 60 IN CNAME target.example.com.",
+			"target.example.com. 60 IN A 192.0.2.10",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		return dns.RcodeSuccess, w.WriteMsg(m)
+	})
+	plugin := EdgeCDNX{
+		Next:               next,
+		DNSEndpointManager: newTestDNSEndpointManager(delegationEndpoint("target.example.com", "A", "192.0.2.20")),
+	}
+	msg, rcode, err := delegationQuery(t, plugin, "alias.example.net.", dns.TypeA)
+	if err != nil || rcode != dns.RcodeSuccess || msg == nil || len(msg.Answer) != 2 {
+		t.Fatalf("ServeDNS() = (%v, %d, %v), want original CNAME and A", msg, rcode, err)
+	}
+	if address := msg.Answer[1].(*dns.A).A.String(); address != "192.0.2.10" {
+		t.Errorf("completed target address changed to %s", address)
+	}
+}
+
+func TestServeDNSCNAMEChains(t *testing.T) {
+	for _, loop := range []bool{false, true} {
+		t.Run(map[bool]string{false: "chain", true: "loop"}[loop], func(t *testing.T) {
+			target := delegationEndpoint("target.example.com", "A", "192.0.2.10")
+			if loop {
+				target = delegationEndpoint("target.example.com", "CNAME", "alias.example.com.")
+			}
+			plugin := EdgeCDNX{
+				DNSEndpointManager: newTestDNSEndpointManager(
+					delegationEndpoint("alias.example.com", "CNAME", "middle.example.com."),
+					delegationEndpoint("middle.example.com", "CNAME", "target.example.com."),
+					target,
+				),
+			}
+			msg, rcode, err := delegationQuery(t, plugin, "alias.example.com.", dns.TypeA)
+			if loop {
+				if rcode != dns.RcodeServerFailure || err == nil || msg != nil {
+					t.Fatalf("loop result = (%v, %d, %v), want no response, SERVFAIL, error", msg, rcode, err)
+				}
+			} else if err != nil || rcode != dns.RcodeSuccess || msg == nil || len(msg.Answer) != 3 {
+				t.Fatalf("chain result = (%v, %d, %v), want CNAME, CNAME, A", msg, rcode, err)
+			}
+		})
+	}
+}
+
+func TestServeDNSLocalZoneCNAMEAndNegativeAnswers(t *testing.T) {
+	plugin := EdgeCDNX{
+		DNSEndpointManager: newTestDNSEndpointManager(),
+		ZoneManager:        delegationZoneManager(t, "example.com."),
+	}
+	zone := plugin.ZoneManager.snapshot.Load().zones["example.com."]
+	for _, text := range []string{
+		"alias.example.com. 300 IN CNAME target.example.com.",
+		"target.example.com. 300 IN A 192.0.2.10",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zone.records = append(zone.records, rr)
+	}
+	for _, tt := range []struct {
+		name      string
+		qtype     uint16
+		wantRcode int
+		wantCount int
+	}{
+		{name: "alias.example.com.", qtype: dns.TypeA, wantCount: 2},
+		{name: "alias.example.com.", qtype: dns.TypeAAAA, wantCount: 1},
+		{name: "alias.example.com.", qtype: dns.TypeCNAME, wantCount: 1},
+		{name: "missing.example.com.", qtype: dns.TypeA, wantRcode: dns.RcodeNameError},
+		{name: "target.example.com.", qtype: dns.TypeAAAA},
+	} {
+		t.Run(tt.name+"/"+dns.TypeToString[tt.qtype], func(t *testing.T) {
+			msg, rcode, err := delegationQuery(t, plugin, tt.name, tt.qtype)
+			if err != nil || rcode != dns.RcodeSuccess || msg == nil {
+				t.Fatalf("ServeDNS() = (%v, %d, %v)", msg, rcode, err)
+			}
+			if msg.Rcode != tt.wantRcode || len(msg.Answer) != tt.wantCount {
+				t.Fatalf("response = %v, want Rcode %d and %d answers", msg, tt.wantRcode, tt.wantCount)
+			}
+			if tt.wantCount == 0 && (len(msg.Ns) != 1 || msg.Ns[0].Header().Rrtype != dns.TypeSOA) {
+				t.Errorf("negative answer lacks SOA: %v", msg.Ns)
+			}
+		})
+	}
 }
 
 func TestBuildNodeResponseTargetPrecedence(t *testing.T) {

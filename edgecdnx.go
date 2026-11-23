@@ -130,6 +130,87 @@ func (e EdgeCDNX) BuildSimpleResponse(dnsEndpoint infrastructurev1alpha1.DNSEndp
 }
 
 func (e EdgeCDNX) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	writer := &dnsResponseCapture{ResponseWriter: w}
+	rcode, err := e.serveDNS(ctx, writer, r)
+	if err != nil || writer.msg == nil {
+		return rcode, err
+	}
+	m := writer.msg
+	state := request.Request{W: w, Req: r}
+	qtype := state.QType()
+	name := state.Name()
+	visited := map[string]bool{name: true}
+	followed := false
+resolve:
+	for qtype != dns.TypeCNAME && qtype != dns.TypeANY && m.Rcode == dns.RcodeSuccess {
+		var target string
+		for _, rr := range m.Answer {
+			if cname, ok := rr.(*dns.CNAME); ok && strings.EqualFold(cname.Hdr.Name, name) {
+				target = dns.Fqdn(strings.ToLower(cname.Target))
+				break
+			}
+		}
+		if target == "" {
+			break
+		}
+		if visited[target] || len(visited) >= 16 {
+			return dns.RcodeServerFailure, fmt.Errorf("edgecdnx: CNAME loop or chain limit exceeded at %s", target)
+		}
+		visited[target] = true
+		for _, rr := range m.Answer {
+			if strings.EqualFold(rr.Header().Name, target) && (rr.Header().Rrtype == qtype || rr.Header().Rrtype == dns.TypeCNAME) {
+				name = target
+				continue resolve
+			}
+		}
+
+		// Follow local data only; recursive resolvers handle external targets.
+		endpoint, endpointErr := e.DNSEndpointManager.getDNSEndpoint(target, qtype)
+		var zone *zoneEntry
+		var conflict bool
+		if e.ZoneManager != nil {
+			zone, conflict = e.ZoneManager.snapshot.Load().lookup(target)
+		}
+		if endpoint == nil && !errors.Is(endpointErr, errConflictingDNS) && zone == nil && !conflict {
+			break
+		}
+		query := r.Copy()
+		query.Question[0].Name = target
+		writer.msg = nil
+		rcode, err = e.serveDNS(ctx, writer, query)
+		if err != nil || writer.msg == nil {
+			return rcode, err
+		}
+		answer := writer.msg
+		m.Answer = append(m.Answer, answer.Answer...)
+		m.Ns = answer.Ns
+		m.Extra = answer.Extra
+		m.Rcode = answer.Rcode
+		m.Truncated = m.Truncated || answer.Truncated
+		name = target
+		followed = true
+	}
+	if followed {
+		state.SizeAndDo(m)
+		m = state.Scrub(m)
+	}
+	if err := w.WriteMsg(m); err != nil {
+		return dns.RcodeServerFailure, err
+	}
+	return rcode, nil
+}
+
+type dnsResponseCapture struct {
+	dns.ResponseWriter
+	msg *dns.Msg
+}
+
+func (w *dnsResponseCapture) WriteMsg(m *dns.Msg) error {
+	w.msg = m
+	return nil
+}
+
+func (e EdgeCDNX) serveDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 	state := request.Request{W: w, Req: r}
 	qname := state.Name()
 	var zones *zoneSnapshot
@@ -290,13 +371,18 @@ func (e EdgeCDNX) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 			}
 			if r.Header().Name == qname {
 				nxdomain = false
-				if r.Header().Rrtype == state.QType() {
+				if r.Header().Rrtype == state.QType() || r.Header().Rrtype == dns.TypeCNAME {
 					m.Answer = append(m.Answer, r)
 				}
 			}
 		}
 
 		// handle NXDOMAIN, NODATA and normal response here.
+		if nxdomain {
+			if snapshot := e.DNSEndpointManager.endpoints.Load(); snapshot != nil {
+				nxdomain = !snapshot.names[qname]
+			}
+		}
 		if nxdomain {
 			m.Rcode = dns.RcodeNameError
 			if soa != nil {

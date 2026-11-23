@@ -81,6 +81,12 @@ endpoints start with fresh state. In-flight requests can finish with old entries
 Endpoint configuration returned by the manager is read-only, including nested
 maps, slices, and pointers.
 
+Snapshots also index normalized endpoint names independently of record type.
+Negative responses use this index to distinguish NXDOMAIN from NODATA with an
+expected O(1) lookup, without scanning endpoints or taking reader locks. The index
+is rebuilt before publication, uses O(unique names) additional memory, and retains
+a name until its last endpoint record type is removed.
+
 RoundRobin and Weighted endpoints cache their sorted matching locations and
 weights on the internal endpoint entry. Warm target lookups use atomic loads,
 without scanning locations, compiling selectors, sorting, or allocating.
@@ -109,6 +115,21 @@ Node-group targeting within the selected location remains supported, and node
 selection still evaluates the selector and current health data.
 
 The plugin implements the `DNSEndpoint` CRD routing modes and record types defined by the API schema:
+
+### CNAME answers
+
+When no endpoint matches the requested type, lookup checks for a CNAME at the
+same name before trying wildcard endpoints. Wildcard lookups also accept CNAMEs.
+Thus `A`, `AAAA`, and other queries for an alias return its CNAME rather than
+NXDOMAIN, following RFC 1034 section 3.6.2.
+
+The response follows locally served CNAME targets and includes available records
+of the requested type. Explicit `CNAME` and `ANY` queries return the alias without
+following it. External targets are left to the recursive resolver; an external
+target without a local address record does not make the alias nonexistent.
+Missing local targets retain NXDOMAIN, while existing local names without the
+requested type return NODATA. CNAME loops and chains exceeding 16 names return
+SERVFAIL.
 
 ### Subdomain delegation
 
