@@ -3,7 +3,7 @@ module github.com/EdgeCDN-X/edgecdnx-plugin
 go 1.26.0
 
 require (
-	github.com/EdgeCDN-X/edgecdnx-controller v1.5.0
+	github.com/EdgeCDN-X/edgecdnx-controller v1.6.0
 	github.com/ancientlore/go-avltree v1.0.3
 	github.com/coredns/caddy v1.1.4
 	github.com/coredns/coredns v1.14.1
